@@ -817,6 +817,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         action_head=None,
         proprio=None,
         proprio_projector=None,
+        return_action_hidden_states: bool = False,
     ):
         """Run L1 regression-based continuous action prediction or discrete action tokens prediction."""
 
@@ -868,7 +869,11 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
             normalized_actions = action_head.predict_action(multi_layer_hidden_states,
                                                 proprio=proprio,
                                                 proprio_projector=proprio_projector)
-            if normalized_actions.size() == (1,): return normalized_actions, None # return the result of test-time router
+            if normalized_actions.size() == (1,):
+                # Router diagnostics can request the action-head input features.
+                # Keep the default return unchanged for normal rollout/eval code.
+                hidden = multi_layer_hidden_states if return_action_hidden_states else None
+                return normalized_actions, hidden # return the result of test-time router
             normalized_actions = normalized_actions.reshape(NUM_ACTIONS_CHUNK, ACTION_DIM)
             normalized_actions = normalized_actions.float().cpu().detach().numpy()
         else:
@@ -898,6 +903,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         proprio_projector=None,
         action_head=None,
         use_film: bool = False,
+        return_action_hidden_states: bool = False,
         **kwargs: str,
     ) -> np.ndarray:
         """Predict actions from input sequence, with options for different prediction methods.
@@ -963,6 +969,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
             action_head=action_head,
             proprio=proprio, # [8]
             proprio_projector=proprio_projector,
+            return_action_hidden_states=return_action_hidden_states,
             )
         if not isinstance(normalized_actions, np.ndarray): return normalized_actions, None # return the result of test-time router
            

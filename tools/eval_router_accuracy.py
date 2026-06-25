@@ -91,6 +91,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--high_conf_threshold", type=float, default=0.8)
     parser.add_argument("--ece_bins", type=int, default=10)
+    parser.add_argument(
+        "--save_hidden_features",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Save pooled action-head input hidden features for full VGLR training.",
+    )
+    parser.add_argument(
+        "--hidden_feature_pooling",
+        choices=("mean", "last_layer_mean"),
+        default="last_layer_mean",
+        help="Pooling used before saving hidden_features when --save_hidden_features is enabled.",
+    )
     parser.add_argument("--output_dir", default="./router_eval")
     parser.add_argument("--csv_name", default=None)
     parser.add_argument("--json_name", default=None)
@@ -209,6 +221,28 @@ def get_initial_state(
     return np.array(state_record["initial_state"])
 
 
+def pool_hidden_feature(hidden: Any, pooling: str):
+    """Pool action-head input hidden states into one CPU vector per scored candidate."""
+    import torch
+
+    if hidden is None:
+        return None
+
+    tensor = hidden.detach().float().cpu()
+    if tensor.dim() > 0 and tensor.shape[0] == 1:
+        tensor = tensor.squeeze(0)
+
+    if tensor.dim() == 1:
+        return tensor
+
+    if pooling == "last_layer_mean" and tensor.dim() >= 3:
+        # Expected router hidden shape after squeeze: [layers, tokens, hidden_dim].
+        return tensor[-1].mean(dim=0)
+
+    reduce_dims = tuple(range(tensor.dim() - 1))
+    return tensor.mean(dim=reduce_dims)
+
+
 def score_candidate(
     base_cfg: Any,
     candidate_key: Any,
@@ -216,7 +250,8 @@ def score_candidate(
     observation: dict[str, Any],
     task_description: str,
     cached_components: tuple[Any, Any, Any, Any] | None,
-) -> tuple[float, tuple[Any, Any, Any, Any] | None]:
+    return_hidden_features: bool = False,
+) -> tuple[float, tuple[Any, Any, Any, Any] | None, Any | None]:
     from experiments.robot.libero.run_libero_eval import initialize_moe_model
     from experiments.robot.robot_utils import get_action
 
@@ -239,12 +274,23 @@ def score_candidate(
         action_head=action_head,
         proprio_projector=proprio_projector,
         use_minivlm=cfg.use_minivlm,
+        return_action_hidden_states=return_hidden_features,
     )
+    hidden = None
+    if return_hidden_features:
+        if not isinstance(router_output, dict) or len(router_output) != 1:
+            raise RuntimeError(f"Expected one router output dict with hidden state, got {type(router_output)}")
+        value = next(iter(router_output.values()))
+        if not isinstance(value, tuple) or len(value) != 2:
+            raise RuntimeError(f"Expected router output tuple(logit, hidden), got {type(value)}: {value}")
+        router_output = {next(iter(router_output.keys())): value[0]}
+        hidden = value[1]
+
     if not isinstance(router_output, dict) or len(router_output) != 1:
         raise RuntimeError(f"Expected one router logit dict, got {type(router_output)}: {router_output}")
 
     logit = next(iter(router_output.values()))
-    return float(logit.detach().float().cpu().reshape(-1)[0].item()), components
+    return float(logit.detach().float().cpu().reshape(-1)[0].item()), components, hidden
 
 
 def release_components(components: tuple[Any, Any, Any, Any] | None) -> None:
@@ -326,6 +372,7 @@ def write_outputs(
     rows: list[dict[str, Any]],
     candidate_names: list[str],
     summary: dict[str, Any],
+    hidden_features: list[Any] | None = None,
 ) -> dict[str, str]:
     import torch
 
@@ -379,18 +426,22 @@ def write_outputs(
     labels = [candidate_names.index(row["target_suite"]) for row in rows if row["target_suite"] in candidate_names]
     if len(labels) != len(rows):
         raise RuntimeError("Every evaluated target suite must be present in task2idx candidates.")
-    torch.save(
-        {
-            "expert_names": candidate_names,
-            "logits": torch.tensor(logits, dtype=torch.float32),
-            "labels": torch.tensor(labels, dtype=torch.long),
-            "task_suite_names": [row["task_suite_name"] for row in rows],
-            "task_descriptions": [row["task_description"] for row in rows],
-            "state_indices": [row["state_idx"] for row in rows],
-            "summary": summary,
-        },
-        pt_path,
-    )
+    payload = {
+        "expert_names": candidate_names,
+        "logits": torch.tensor(logits, dtype=torch.float32),
+        "labels": torch.tensor(labels, dtype=torch.long),
+        "task_suite_names": [row["task_suite_name"] for row in rows],
+        "task_descriptions": [row["task_description"] for row in rows],
+        "state_indices": [row["state_idx"] for row in rows],
+        "summary": summary,
+    }
+    if hidden_features is not None:
+        if len(hidden_features) != len(rows):
+            raise RuntimeError(f"hidden_features rows ({len(hidden_features)}) != evaluated rows ({len(rows)})")
+        payload["hidden_features"] = torch.stack(hidden_features).to(torch.float32)
+        payload["hidden_feature_pooling"] = args.hidden_feature_pooling
+        payload["hidden_feature_note"] = "Mean over candidate expert hidden features after per-candidate pooling."
+    torch.save(payload, pt_path)
 
     return {"csv": str(csv_path), "json": str(json_path), "pt": str(pt_path)}
 
@@ -431,6 +482,7 @@ def main() -> None:
 
     benchmark_dict = benchmark.get_benchmark_dict()
     rows: list[dict[str, Any]] = []
+    hidden_feature_rows: list[Any] | None = [] if args.save_hidden_features else None
     cached: dict[str, tuple[Any, Any, Any, Any]] = {}
 
     try:
@@ -462,22 +514,33 @@ def main() -> None:
 
                         observation, _ = prepare_observation(obs, resize_size)
                         logits: list[float] = []
+                        candidate_hidden_features = []
                         for candidate_key, candidate_idx in candidates:
                             candidate_name = suite_name(candidate_key)
                             components = cached.get(candidate_name)
-                            logit, components = score_candidate(
+                            logit, components, hidden = score_candidate(
                                 cfg,
                                 candidate_key,
                                 int(candidate_idx),
                                 observation,
                                 task_description,
                                 components,
+                                return_hidden_features=args.save_hidden_features,
                             )
                             logits.append(logit)
+                            if args.save_hidden_features:
+                                pooled_hidden = pool_hidden_feature(hidden, args.hidden_feature_pooling)
+                                if pooled_hidden is None:
+                                    raise RuntimeError(
+                                        "Hidden feature export was requested, but the model returned no hidden state."
+                                    )
+                                candidate_hidden_features.append(pooled_hidden)
                             if args.cache_expert_models:
                                 cached[candidate_name] = components
                             else:
                                 release_components(components)
+                        if args.save_hidden_features:
+                            hidden_feature_rows.append(torch.stack(candidate_hidden_features).mean(dim=0))
 
                         logits_tensor = torch.tensor(logits, dtype=torch.float32)
                         probs_tensor = F.softmax(logits_tensor, dim=0)
@@ -525,7 +588,7 @@ def main() -> None:
             release_components(components)
 
     summary = summarize_rows(rows, candidate_names, args.ece_bins)
-    paths = write_outputs(args, rows, candidate_names, summary)
+    paths = write_outputs(args, rows, candidate_names, summary, hidden_feature_rows)
 
     print(json.dumps({"summary": summary, "outputs": paths}, indent=2))
 

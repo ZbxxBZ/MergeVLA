@@ -770,6 +770,7 @@ def get_vla_action(
     action_head: Optional[torch.nn.Module] = None,
     proprio_projector: Optional[torch.nn.Module] = None,
     use_minivlm: bool = False,
+    return_action_hidden_states: bool = False,
 ) -> List[np.ndarray]:
     """
     Generate action predictions with the VLA policy.
@@ -830,22 +831,33 @@ def get_vla_action(
         # Generate action
         if action_head is None:
             # Standard VLA output (single-image inputs, discrete actions)
-            action, _ = vla.predict_action(**inputs, unnorm_key=cfg.unnorm_key, do_sample=False)
+            action, action_hidden_states = vla.predict_action(
+                **inputs,
+                unnorm_key=cfg.unnorm_key,
+                do_sample=False,
+                return_action_hidden_states=return_action_hidden_states,
+            )
         else:
             # Custom action head for continuous actions
-            action, _ = vla.predict_action(
+            action, action_hidden_states = vla.predict_action(
                 **inputs,
                 unnorm_key=cfg.unnorm_key,
                 do_sample=False,
                 proprio=proprio,
                 proprio_projector=proprio_projector,
                 action_head=action_head,
+                return_action_hidden_states=return_action_hidden_states,
             )
             if not isinstance(action, np.ndarray):
+                if return_action_hidden_states:
+                    return {cfg.expert_name: (action, action_hidden_states)}
                 return {cfg.expert_name: action} 
 
     # Extract subset of actions for open loop steps
-    return [action[i] for i in range(min(len(action), cfg.num_open_loop_steps))]
+    actions = [action[i] for i in range(min(len(action), cfg.num_open_loop_steps))]
+    if return_action_hidden_states:
+        return actions, action_hidden_states
+    return actions
 
 
 def get_action_from_server(

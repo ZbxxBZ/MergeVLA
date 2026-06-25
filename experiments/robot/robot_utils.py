@@ -106,6 +106,7 @@ def get_action(
     action_head: Optional[torch.nn.Module] = None,
     proprio_projector: Optional[torch.nn.Module] = None,
     use_minivlm: bool = False,
+    return_action_hidden_states: bool = False,
 ) -> Union[List[np.ndarray], np.ndarray]:
     """
     Query the model to get action predictions.
@@ -135,7 +136,8 @@ def get_action(
                 task_label=task_label,
                 action_head=action_head,
                 proprio_projector=proprio_projector,
-                use_minivlm=use_minivlm
+                use_minivlm=use_minivlm,
+                return_action_hidden_states=return_action_hidden_states,
             )
         else:
             raise ValueError(f"Unsupported model family: {cfg.model_family}")
